@@ -16,11 +16,23 @@
 
   <section id="view-notstaff" data-view hidden>
     <h1>スタッフ登録がまだです</h1>
-    <p>下の「スタッフ番号」を、主催者に伝えてください。名簿の「スタッフ」の表に入れてもらうと使えるようになります。</p>
-    <p class="mono" id="staff-code"></p>
+    <p>主催者から受け取った<strong>「招待QR」</strong>を読んでください。読むだけで、スタッフとして登録されます。</p>
+    <button class="btn" id="invite-scan-btn">招待QRを読む</button>
+    <label for="invite-code">読めないときは、招待リンクか招待コードを入力</label>
+    <div class="row">
+      <input type="text" id="invite-code" maxlength="200" autocapitalize="characters" autocomplete="off" placeholder="例：K7F3Q9XA2M">
+      <button class="btn ghost" id="invite-btn" style="width:auto;flex:none;white-space:nowrap;padding:12px 18px;margin-top:0">登録</button>
+    </div>
+    <p class="small" id="invite-msg" role="alert"></p>
+    <details style="margin-top:24px">
+      <summary class="small">招待QRを持っていないとき</summary>
+      <p class="small" style="margin-top:8px">下の「スタッフ番号」を主催者に伝えると、主催者が名簿に登録できます。</p>
+      <p class="mono" id="staff-code"></p>
+    </details>
   </section>
 
   <section id="view-scan" data-view hidden>
+    <div id="welcome" class="result good" style="margin:0 0 16px" hidden></div>
     <h1 id="role-title"></h1>
     <p class="sub" id="staff-name"></p>
 
@@ -101,18 +113,94 @@
     setText("dump", JSON.stringify(r.data, null, 2));
   }
 
+  // ---- 招待コードを取り出す（招待リンクのURL・読んだQRの中身・手で入れた文字のどれでも） ----
+  function inviteFrom(text) {
+    const t = String(text || "").trim();
+    if (!t) return "";
+    const m = t.match(/[?&]invite=([A-Za-z0-9]+)/) || t.match(/invite%3D([A-Za-z0-9]+)/i);
+    if (m) return m[1].toUpperCase();
+    const c = t.replace(/[\s-]/g, "").toUpperCase();
+    return /^[A-Z2-9]{10}$/.test(c) ? c : "";
+  }
+  function inviteInUrl() {
+    // LINEで開くと、招待コードが「liff.state」の中に入って届くことがあるので、両方を見る
+    const q = new URLSearchParams(location.search);
+    return inviteFrom(q.get("invite") ? "?invite=" + q.get("invite") : (q.get("liff.state") || ""));
+  }
+  function clearInviteInUrl() {
+    if (CFG.DEMO || !history.replaceState) return;
+    history.replaceState(null, "", location.pathname);
+  }
+  async function redeem(code) {
+    const r = await api("redeemInvite", { idToken: token(), code: code });
+    staff = r.staff;
+    clearInviteInUrl();
+    const w = $("welcome");
+    w.innerHTML = "";
+    const s = document.createElement("strong");
+    s.textContent = r.already ? "スタッフ登録済みです" : "スタッフとして登録しました";
+    w.appendChild(s);
+    w.appendChild(document.createTextNode("担当：" + staff.role));
+    w.hidden = false;
+    startScan();
+  }
+
   // ---- はじめに：スタッフかどうか確かめる ----
+  const urlInvite = inviteInUrl();
   try {
-    session = await login(CFG.LIFF_ID_STAFF, "staff");
-    const r = await api("staffMe", { idToken: session.idToken });
+    session = await login(CFG.LIFF_ID_STAFF, urlInvite ? "newstaff" : "staff");
+  } catch (e) { showError(e); return; }
+
+  $("invite-scan-btn").addEventListener("click", async function () {
+    setText("invite-msg", "");
+    if (!CFG.DEMO && window.liff && liff.isApiAvailable && liff.isApiAvailable("scanCodeV2")) {
+      try {
+        const r = await liff.scanCodeV2();
+        if (r && r.value) await tryRedeem(r.value);
+      } catch (e) { setText("invite-msg", "読み取りを中止しました。招待コードの入力も使えます。"); }
+    } else {
+      setText("invite-msg", CFG.DEMO
+        ? "お試しモードではカメラを使いません。招待コードを下に入れてください。"
+        : "この画面ではカメラが使えません。スマホのカメラで招待QRを読むか、招待コードを入力してください。");
+      $("invite-code").focus();
+    }
+  });
+  async function tryRedeem(text) {
+    const code = inviteFrom(text);
+    if (!code) { setText("invite-msg", "招待QRではないようです。主催者からもらったQRを読んでください。"); return; }
+    setText("invite-msg", "登録しています…");
+    try { await redeem(code); } catch (e) { setText("invite-msg", e.message); }
+  }
+  $("invite-btn").addEventListener("click", function () { tryRedeem($("invite-code").value); });
+  $("invite-code").addEventListener("keydown", function (e) { if (e.key === "Enter") tryRedeem(this.value); });
+
+  if (urlInvite) {
+    try { await redeem(urlInvite); return; }
+    catch (e) {
+      // 招待が使えなかった。すでにスタッフなら、いつもの画面に進む
+      try { staff = (await api("staffMe", { idToken: token() })).staff; }
+      catch (e2) {
+        if (e2.staffCode) { setText("staff-code", e2.staffCode); setText("invite-msg", e.message); show("view-notstaff"); return; }
+        showError(e2); return;
+      }
+      setText("scan-msg", "招待QR：" + e.message);
+      startScan(); return;
+    }
+  }
+  try {
+    const r = await api("staffMe", { idToken: token() });
     staff = r.staff;
   } catch (e) {
     if (e.staffCode) { setText("staff-code", e.staffCode); show("view-notstaff"); return; }
     showError(e); return;
   }
+  startScan();
+
+  function startScan() {
   applyRole();
   show("view-scan");
-  if (CFG.DEMO) {
+  if (CFG.DEMO && !startScan.done) {
+    startScan.done = true;
     $("demo-role").hidden = false; $("demo-dump").hidden = false;
     $("demo-role-select").value = staff.role;
     refreshDump();
@@ -124,6 +212,7 @@
       if (!confirm("お試しの記録を全部消します。よろしいですか？")) return;
       await api("demoReset", {}); location.reload();
     });
+  }
   }
 
   // ---- 会員番号が分かったら、名前と状況を出す ----

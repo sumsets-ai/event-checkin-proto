@@ -1,7 +1,7 @@
 // お試しモード用の「裏側のまね」。
 // 本番の Google Apps Script（gas/Code.gs）と同じ決まりで動き、データはこのブラウザの中（localStorage）にだけ保存します。
 (function () {
-  const KEY = "kanagawa-proto-demo-v1";
+  const KEY = "kanagawa-proto-demo-v2";
   const ID_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 0・O・1・I を除いた32文字
   const EVENT_ID = "E2027KN";
 
@@ -23,7 +23,12 @@
       attendance: [],
       booths: [],
       // お試しスタッフ：受付係とブース係を切り替えられるようにしておく
-      staff: [{ lineUserId: "U-demo-staff", name: "お試しスタッフ", role: "受付", active: true }]
+      staff: [{ lineUserId: "U-demo-staff", name: "お試しスタッフ", role: "受付", active: true }],
+      // お試しの招待QR（staff.html?invite=招待コード で開くと、新しいスタッフとして試せる）
+      invites: [
+        { code: "DEMYBTHA22", role: "A社ブース", from: "", to: "", max: 3, used: 0, active: true },
+        { code: "DEMYUKTK22", role: "受付", from: "", to: "", max: 1, used: 0, active: true }
+      ]
     };
   }
   function save(d) { store.set(KEY, JSON.stringify(d)); }
@@ -31,6 +36,7 @@
   function userFromToken(token) {
     if (token === "demo-visitor") return "U-demo-visitor";
     if (token === "demo-staff") return "U-demo-staff";
+    if (token === "demo-newstaff") return "U-demo-newstaff";
     throw new Error("本人確認ができませんでした。");
   }
   function newId(d) {
@@ -90,6 +96,28 @@
     staffMe: function (d, b) {
       const s = requireStaff(d, b.idToken);
       return { ok: true, staff: { name: s.name, role: s.role }, eventId: EVENT_ID };
+    },
+    redeemInvite: function (d, b) {
+      const uid = userFromToken(b.idToken);
+      const code = String(b.code || "").replace(/[\s-]/g, "").toUpperCase();
+      if (!/^[A-Z2-9]{10}$/.test(code)) throw new Error("招待QRの形が違います。主催者に確かめてください。");
+      const inv = (d.invites || []).find(function (x) { return x.code === code; });
+      if (!inv) throw new Error("この招待QRは使えません。主催者に確かめてください。");
+      if (!inv.active) throw new Error("この招待QRは止められています。主催者に確かめてください。");
+      const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
+      if (inv.from && today < inv.from) throw new Error("この招待QRは " + inv.from + " から使えます。");
+      if (inv.to && today > inv.to) throw new Error("この招待QRの期限（" + inv.to + "）が過ぎています。");
+      const mine = d.staff.find(function (x) { return x.lineUserId === uid; });
+      if (mine && !mine.active) throw new Error("このLINEはスタッフから外されています。主催者に確かめてください。");
+      if (mine && mine.role === inv.role) return { ok: true, already: true, staff: { name: mine.name, role: mine.role } };
+      inv.usedBy = inv.usedBy || [];
+      const firstTime = inv.usedBy.indexOf(uid) < 0;
+      if (firstTime && inv.usedBy.length >= inv.max) throw new Error("この招待QRは決められた人数（" + inv.max + "人）まで使われました。主催者に確かめてください。");
+      let s = mine;
+      if (s) { s.role = inv.role; s.how = "招待 " + code; }
+      else { s = { lineUserId: uid, name: "お試し新スタッフ", role: inv.role, active: true, how: "招待 " + code }; d.staff.push(s); }
+      if (firstTime) { inv.usedBy.push(uid); inv.used = inv.usedBy.length; }
+      return { ok: true, already: false, staff: { name: s.name, role: s.role } };
     },
     // お試しモードだけの機能：スタッフの担当（受付／ブース名）を切り替える
     demoSetRole: function (d, b) {
