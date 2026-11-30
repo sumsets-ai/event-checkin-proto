@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>スタッフ用 読み取り（試作）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="demo-bar" id="demo-bar" hidden>お試しモード（LINE・Googleにはつながっていません）</div>
+<main>
+  <p class="kicker" id="event-name"></p>
+
+  <section id="view-loading" data-view><div class="spinner" aria-label="読み込み中"></div></section>
+
+  <section id="view-notstaff" data-view hidden>
+    <h1>スタッフ登録がまだです</h1>
+    <p>下の「スタッフ番号」を、主催者に伝えてください。名簿の「スタッフ」の表に入れてもらうと使えるようになります。</p>
+    <p class="mono" id="staff-code"></p>
+  </section>
+
+  <section id="view-scan" data-view hidden>
+    <h1 id="role-title"></h1>
+    <p class="sub" id="staff-name"></p>
+
+    <div id="demo-role" hidden>
+      <label for="demo-role-select">（お試し）担当を切り替える</label>
+      <select id="demo-role-select">
+        <option>受付</option><option>A社ブース</option><option>B社ブース</option>
+      </select>
+    </div>
+
+    <button class="btn" id="scan-btn">来場者のQRを読む</button>
+    <label for="manual-id">読めないときは会員番号を入力</label>
+    <div class="row">
+      <input type="text" id="manual-id" maxlength="9" autocapitalize="characters" autocomplete="off" placeholder="例：K7F3 Q9XA">
+      <button class="btn ghost" id="manual-btn" style="width:auto;flex:none;white-space:nowrap;padding:12px 18px;margin-top:0">確認</button>
+    </div>
+    <p class="small" id="scan-msg" role="alert"></p>
+
+    <div id="person" hidden>
+      <div class="card" style="text-align:left">
+        <div class="small">会員番号 <span id="p-id"></span></div>
+        <div style="font-size:20px;font-weight:700" id="p-name"></div>
+        <div class="sub" id="p-job"></div>
+        <div class="small" id="p-status"></div>
+      </div>
+      <div id="act-checkin" hidden>
+        <button class="btn ok" id="checkin-btn">受付する</button>
+      </div>
+      <div id="act-booth" hidden>
+        <p style="margin-top:14px;font-weight:700">ご本人に聞いてください：<br>「<span id="booth-name"></span>から、あとで案内を受け取りますか？」</p>
+        <div class="row">
+          <button class="btn ok" id="consent-yes">受け取る</button>
+          <button class="btn ghost" id="consent-no">受け取らない</button>
+        </div>
+      </div>
+      <div id="result" class="result" hidden></div>
+    </div>
+
+    <details id="demo-dump" hidden style="margin-top:28px">
+      <summary class="small">（お試し）いま記録されている中身を見る</summary>
+      <pre class="mono" id="dump" style="white-space:pre-wrap"></pre>
+      <button class="btn ghost" id="reset-btn">お試しの記録を全部消す</button>
+    </details>
+  </section>
+
+  <section id="view-error" data-view hidden>
+    <h1>うまくいきませんでした</h1>
+    <p id="error-text"></p>
+    <button class="btn ghost" onclick="location.reload()">もう一度ためす</button>
+  </section>
+</main>
+
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script src="demo-backend.js"></script>
+<script>
+(async function () {
+  const { CFG, login, api, $, show, setText, showError, formatTime } = window.App;
+  setText("event-name", CFG.EVENT_NAME);
+  $("demo-bar").hidden = !CFG.DEMO;
+  let session, staff, currentId = "";
+
+  function token() {
+    if (!CFG.DEMO && window.liff) session.idToken = liff.getIDToken();
+    return session.idToken;
+  }
+  function applyRole() {
+    const isDesk = staff.role === "受付";
+    setText("role-title", isDesk ? "受付" : staff.role);
+    setText("staff-name", "担当：" + staff.name);
+    setText("booth-name", staff.role);
+    $("person").hidden = true;
+  }
+  async function refreshDump() {
+    if (!CFG.DEMO) return;
+    const r = await api("demoDump", {});
+    setText("dump", JSON.stringify(r.data, null, 2));
+  }
+
+  // ---- はじめに：スタッフかどうか確かめる ----
+  try {
+    session = await login(CFG.LIFF_ID_STAFF, "staff");
+    const r = await api("staffMe", { idToken: session.idToken });
+    staff = r.staff;
+  } catch (e) {
+    if (e.staffCode) { setText("staff-code", e.staffCode); show("view-notstaff"); return; }
+    showError(e); return;
+  }
+  applyRole();
+  show("view-scan");
+  if (CFG.DEMO) {
+    $("demo-role").hidden = false; $("demo-dump").hidden = false;
+    $("demo-role-select").value = staff.role;
+    refreshDump();
+    $("demo-role-select").addEventListener("change", async function () {
+      const r = await api("demoSetRole", { idToken: token(), role: this.value });
+      staff = r.staff; applyRole();
+    });
+    $("reset-btn").addEventListener("click", async function () {
+      if (!confirm("お試しの記録を全部消します。よろしいですか？")) return;
+      await api("demoReset", {}); location.reload();
+    });
+  }
+
+  // ---- 会員番号が分かったら、名前と状況を出す ----
+  async function lookup(raw) {
+    const id = String(raw || "").replace(/[\s-]/g, "").toUpperCase();
+    setText("scan-msg", "");
+    if (!/^[A-Z2-9]{8}$/.test(id)) { setText("scan-msg", "会員番号の形が違います（英数字8文字）。"); return; }
+    try {
+      const r = await api("lookup", { idToken: token(), customerId: id });
+      currentId = id;
+      setText("p-id", id.slice(0, 4) + " " + id.slice(4));
+      setText("p-name", r.customer.name + " さん");
+      setText("p-job", r.customer.job);
+      const isDesk = staff.role === "受付";
+      setText("p-status", isDesk
+        ? (r.checkedInAt ? "受付済み（" + formatTime(r.checkedInAt) + "）" : "まだ受付していません")
+        : (r.visitedAt ? "このブースは記録済み（" + formatTime(r.visitedAt) + "）" : "このブースは初めて"));
+      $("act-checkin").hidden = !isDesk;
+      $("act-booth").hidden = isDesk;
+      $("result").hidden = true;
+      $("person").hidden = false;
+    } catch (e) { setText("scan-msg", e.message); $("person").hidden = true; }
+  }
+  function result(ok, title, detail) {
+    const el = $("result");
+    el.className = "result " + (ok ? "good" : "warn");
+    el.innerHTML = "";
+    const s = document.createElement("strong"); s.textContent = title; el.appendChild(s);
+    if (detail) el.appendChild(document.createTextNode(detail));
+    el.hidden = false;
+    $("act-checkin").hidden = true; $("act-booth").hidden = true;
+    refreshDump();
+  }
+
+  $("scan-btn").addEventListener("click", async function () {
+    // LINEアプリの中なら、LINEのカメラで読む。それ以外は番号入力をお願いする。
+    if (!CFG.DEMO && window.liff && liff.isApiAvailable && liff.isApiAvailable("scanCodeV2")) {
+      try {
+        const r = await liff.scanCodeV2();
+        if (r && r.value) await lookup(r.value);
+      } catch (e) { setText("scan-msg", "読み取りを中止しました。番号入力も使えます。"); }
+    } else {
+      setText("scan-msg", CFG.DEMO
+        ? "お試しモードではカメラを使いません。来場者画面に出ている会員番号を下に入れてください。"
+        : "この画面ではカメラが使えません。LINEアプリの中で開くか、番号を入力してください。");
+      $("manual-id").focus();
+    }
+  });
+  $("manual-btn").addEventListener("click", function () { lookup($("manual-id").value); });
+  $("manual-id").addEventListener("keydown", function (e) { if (e.key === "Enter") lookup(this.value); });
+
+  $("checkin-btn").addEventListener("click", async function () {
+    this.disabled = true;
+    try {
+      const r = await api("checkin", { idToken: token(), customerId: currentId });
+      setText("p-status", "受付済み（" + formatTime(r.checkedInAt) + "）");
+      r.already ? result(false, "すでに受付済みです", "（" + formatTime(r.checkedInAt) + "）") : result(true, "受付しました", "");
+    } catch (e) { result(false, "受付できませんでした", e.message); }
+    this.disabled = false;
+  });
+  async function booth(consent) {
+    try {
+      const r = await api("boothVisit", { idToken: token(), customerId: currentId, consent: consent });
+      setText("p-status", "このブースは記録済み（" + formatTime(r.at) + "）");
+      result(true, r.already ? "記録を更新しました" : "記録しました", consent ? "（案内を受け取る）" : "（案内は受け取らない）");
+    } catch (e) { result(false, "記録できませんでした", e.message); }
+  }
+  $("consent-yes").addEventListener("click", function () { booth(true); });
+  $("consent-no").addEventListener("click", function () { booth(false); });
+})();
+</script>
+</body>
+</html>

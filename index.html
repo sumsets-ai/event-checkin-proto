@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>来場登録（試作）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="demo-bar" id="demo-bar" hidden>お試しモード（LINE・Googleにはつながっていません）</div>
+<main>
+  <p class="kicker" id="event-name"></p>
+
+  <section id="view-loading" data-view><div class="spinner" aria-label="読み込み中"></div></section>
+
+  <section id="view-form" data-view hidden>
+    <h1>来場の事前登録</h1>
+    <p class="sub">LINEで本人確認ができました。あと少しで、入場用の会員証（QRコード）が出ます。</p>
+    <form id="reg-form" novalidate>
+      <label for="f-name">お名前</label>
+      <input type="text" id="f-name" maxlength="40" autocomplete="name" required>
+
+      <label for="f-job">お仕事</label>
+      <select id="f-job" required>
+        <option value="">選んでください</option>
+        <option>サロンオーナー</option><option>勤務トリマー</option><option>学生</option>
+        <option>メーカー・販売</option><option>その他</option>
+      </select>
+
+      <label for="f-area">お住まいの地域</label>
+      <select id="f-area" required>
+        <option value="">選んでください</option>
+        <option>神奈川県</option><option>東京都</option><option>千葉県</option><option>埼玉県</option>
+        <option>静岡県</option><option>その他</option>
+      </select>
+
+      <label for="f-phone">電話番号<span class="opt">任意・同じ人の確認に使います</span></label>
+      <input type="tel" id="f-phone" maxlength="20" autocomplete="tel" inputmode="tel">
+
+      <label for="f-email">メールアドレス<span class="opt">任意</span></label>
+      <input type="email" id="f-email" maxlength="80" autocomplete="email">
+
+      <div class="notice">
+        いただいた情報は、主催者が<strong>このイベントの受付・運営</strong>に使います。
+        次回以降のイベントのご案内は、下の「案内を受け取る」にチェックした方にだけお送りします。
+        協賛企業に名前や連絡先を渡すのは、会場のブースでご本人が「案内を受け取る」と答えた場合だけです。
+      </div>
+      <label class="check"><input type="checkbox" id="f-agree" required> 上の使い道に同意します（必須）</label>
+      <label class="check"><input type="checkbox" id="f-news"> 次回以降のイベントの案内を受け取る（任意）</label>
+
+      <button type="submit" class="btn" id="reg-submit">登録して会員証を出す</button>
+      <p class="small" id="form-msg" role="alert"></p>
+    </form>
+  </section>
+
+  <section id="view-card" data-view hidden>
+    <h1>あなたの会員証</h1>
+    <div class="card">
+      <div class="qr" id="card-qr" aria-label="入場用QRコード"></div>
+      <div class="id" id="card-id"></div>
+      <div class="name" id="card-name"></div>
+    </div>
+    <div class="notice">当日は、受付とブースでこの画面を見せてください。このページを開けば、いつでも同じ会員証が出ます。<br>画面の明るさを上げると、読み取りが早くなります。</div>
+  </section>
+
+  <section id="view-error" data-view hidden>
+    <h1>うまくいきませんでした</h1>
+    <p id="error-text"></p>
+    <button class="btn ghost" onclick="location.reload()">もう一度ためす</button>
+  </section>
+</main>
+
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script src="demo-backend.js"></script>
+<script>
+(async function () {
+  const { CFG, login, api, $, show, setText, showError, drawQr } = window.App;
+  setText("event-name", CFG.EVENT_NAME);
+  $("demo-bar").hidden = !CFG.DEMO;
+  let session;
+
+  function showCard(c) {
+    drawQr($("card-qr"), c.id);
+    setText("card-id", c.id.slice(0, 4) + " " + c.id.slice(4));
+    setText("card-name", c.name + " さん");
+    show("view-card");
+  }
+
+  try {
+    session = await login(CFG.LIFF_ID_VISITOR, "visitor");
+    const me = await api("me", { idToken: session.idToken });
+    if (me.registered) { showCard(me.customer); return; }
+    if (session.displayName) $("f-name").value = session.displayName;
+    show("view-form");
+  } catch (e) { showError(e); return; }
+
+  $("reg-form").addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const name = $("f-name").value.trim(), job = $("f-job").value, area = $("f-area").value;
+    if (!name || !job || !area) { setText("form-msg", "お名前・お仕事・地域を入れてください。"); return; }
+    const email = $("f-email").value.trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setText("form-msg", "メールアドレスの形が正しくありません。"); return; }
+    if (!$("f-agree").checked) { setText("form-msg", "使い道への同意にチェックをお願いします。"); return; }
+    $("reg-submit").disabled = true; setText("form-msg", "登録しています…");
+    try {
+      // LINEの本人証明は時間がたつと切れるので、送る直前に取り直す
+      if (!CFG.DEMO && window.liff) session.idToken = liff.getIDToken();
+      const res = await api("register", {
+        idToken: session.idToken, name: name, job: job, area: area,
+        phone: $("f-phone").value, email: $("f-email").value,
+        agreePurpose: true, agreeNews: $("f-news").checked
+      });
+      showCard(res.customer);
+    } catch (e) {
+      setText("form-msg", e.message);
+      $("reg-submit").disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>
